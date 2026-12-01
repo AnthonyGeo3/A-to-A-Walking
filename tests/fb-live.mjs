@@ -18,6 +18,14 @@
 // anyone can read the shared data, only Ant and Amy can write, and only they
 // can read the private notes and photos. Without it everything is allowed,
 // which is how the project was set up before the rules went in.
+//
+// The connection: by default the phone is connected at once. With
+// `connectAfter: ms` it starts unconnected, the way a slow phone does. Until
+// then a listener only sees what this phone wrote itself (Firestore's local
+// copy, marked fromCache), plain writes show at once and are confirmed on
+// connecting, and a transaction is saved but not seen until the connection
+// comes up, because Firestore never shows a transaction locally.
+// window.__fb.connect() and .disconnect() move it by hand.
 
 const ts = (d) => {
   const date = d instanceof Date ? d : new Date(d);
@@ -29,8 +37,21 @@ const state = (window.__fb = window.__fb || {
   subs: [],          // { path, id|null, cb }
   writes: [],        // every write, for assertions
   seq: 0,
-  failNext: null     // set to an Error to make the next write throw
+  failNext: null,    // set to an Error to make the next write throw
+  connected: true,
+  everConnected: true,
+  local: {},         // path -> Set of ids this phone wrote while unconnected
+  waiting: []        // write confirmations held until the connection comes up
 });
+if (!('started' in state)) {
+  state.started = true;
+  const after = (window.__fixture || {}).connectAfter;
+  if (typeof after === 'number') {
+    state.connected = false;
+    state.everConnected = false;
+    setTimeout(() => state.connect(), after);
+  }
+}
 
 export const ACCOUNTS = {
   'ant@test.example': { password: 'walk-walk', uid: 'uid-ant' },
@@ -82,25 +103,23 @@ function seed(path) {
   return m;
 }
 
+// What this phone can see: everything once it has ever connected, otherwise
+// only what it wrote itself.
+const visible = (path, id) => state.everConnected || (state.local[path] && state.local[path].has(id));
+const metadata = (path) => ({
+  fromCache: !state.connected,
+  hasPendingWrites: !state.connected && !!(state.local[path] && state.local[path].size)
+});
+
 const snapDoc = (ref) => {
   const m = seed(ref.col);
-  const data = m.get(ref.id);
-  return { id: ref.id, ref, exists: () => data !== undefined, data: () => (data === undefined ? undefined : { ...data }) };
+  const data = visible(ref.col, ref.id) ? m.get(ref.id) : undefined;
+  return { id: ref.id, ref, metadata: metadata(ref.col), exists: () => data !== undefined, data: () => (data === undefined ? undefined : { ...data }) };
 };
 
-// Like the real thing: a collection listener hears every change in it, a
-// document listener only changes to its own document.
-function fire(path, ids) {
-  state.subs.forEach((s) => {
-    if (s.path !== path) return;
-    if (s.id == null) s.cb(snapCol(path));
-    else if (!ids || ids.has(s.id)) s.cb(snapDoc({ col: path, id: s.id }));
-  });
-}
-
-function snapCol(path) {
+function snapCol(path, previous) {
   const m = seed(path);
-  let docs = [...m.entries()].map(([id, data]) => ({ id, data: () => ({ ...data }) }));
+  let docs = [...m.entries()].filter(([id]) => visible(path, id)).map(([id, data]) => ({ id, data: () => ({ ...data }) }));
   // The app queries logs with orderBy('date', 'desc'); keep that order.
   if (/challengeLogs$/.test(path)) {
     docs.sort((a, b) => {
@@ -108,7 +127,64 @@ function snapCol(path) {
       return (db ? db.toMillis() : 0) - (da ? da.toMillis() : 0);
     });
   }
-  return { docs, size: docs.length, empty: docs.length === 0, forEach: (f) => docs.forEach(f) };
+  const now = new Map(docs.map((d) => [d.id, JSON.stringify(d.data())]));
+  const changes = [];
+  now.forEach((v, id) => {
+    if (!previous || !previous.has(id)) changes.push({ type: 'added', doc: docs.find((d) => d.id === id) });
+    else if (previous.get(id) !== v) changes.push({ type: 'modified', doc: docs.find((d) => d.id === id) });
+  });
+  if (previous) previous.forEach((v, id) => { if (!now.has(id)) changes.push({ type: 'removed', doc: { id, data: () => undefined } }); });
+  return { docs, size: docs.length, empty: docs.length === 0, metadata: metadata(path), forEach: (f) => docs.forEach(f), docChanges: () => changes, __seen: now };
+}
+
+// Like the real thing: a listener hears a change only when its data changed,
+// or, if it asked for metadata changes, when the connection state did.
+function deliver(sub) {
+  if (sub.id == null) {
+    const snap = snapCol(sub.path, sub.last);
+    const meta = JSON.stringify(snap.metadata);
+    if (sub.last && !snap.docChanges().length && !(sub.withMeta && meta !== sub.lastMeta)) return;
+    sub.last = snap.__seen; sub.lastMeta = meta;
+    sub.cb(snap);
+  } else {
+    const snap = snapDoc({ col: sub.path, id: sub.id });
+    const data = JSON.stringify(snap.exists() ? snap.data() : null), meta = JSON.stringify(snap.metadata);
+    if (sub.delivered && data === sub.lastData && !(sub.withMeta && meta !== sub.lastMeta)) return;
+    sub.delivered = true; sub.lastData = data; sub.lastMeta = meta;
+    sub.cb(snap);
+  }
+}
+
+// A collection listener hears every change in it, a document listener only
+// changes to its own document.
+function fire(path, ids) {
+  state.subs.forEach((s) => {
+    if (s.path !== path || !s.ready) return;
+    if (s.id == null || !ids || ids.has(s.id)) deliver(s);
+  });
+}
+
+state.connect = () => {
+  if (state.connected) return;
+  state.connected = true;
+  state.everConnected = true;
+  state.local = {};
+  state.subs.forEach((s) => { if (s.ready) deliver(s); });
+  const held = state.waiting; state.waiting = [];
+  held.forEach((done) => done());
+};
+state.disconnect = () => {
+  if (!state.connected) return;
+  state.connected = false;
+  state.subs.forEach((s) => { if (s.ready) deliver(s); });
+};
+// A plain write: seen locally at once, confirmed once connected.
+function confirmed() {
+  return state.connected ? Promise.resolve() : new Promise((done) => state.waiting.push(done));
+}
+function noteLocal(path, id) {
+  if (state.connected) return;
+  (state.local[path] = state.local[path] || new Set()).add(id);
 }
 
 function maybeFail() {
@@ -116,16 +192,26 @@ function maybeFail() {
 }
 
 const DELETE = { __deleteField: true };
-const dropDeleted = (o) => { Object.keys(o).forEach((k) => { if (o[k] && o[k].__deleteField) delete o[k]; }); return o; };
+// deleteField() removes the key; increment(n) adds to what is stored.
+const resolve = (old, data) => {
+  const out = { ...old, ...data };
+  Object.keys(data).forEach((k) => {
+    const v = data[k];
+    if (v && v.__deleteField) delete out[k];
+    else if (v && typeof v.__increment === 'number') out[k] = (typeof old[k] === 'number' ? old[k] : 0) + v.__increment;
+  });
+  return out;
+};
 
-function write(ref, data, mode) {
+function write(ref, data, mode, { local = true } = {}) {
   const m = seed(ref.col);
   if (mode === 'delete') m.delete(ref.id);
   else if (mode === 'update') {
     if (!m.has(ref.id)) throw new Error('No document to update: ' + ref.col + '/' + ref.id);
-    m.set(ref.id, dropDeleted({ ...m.get(ref.id), ...data }));
-  } else if (mode === 'merge') m.set(ref.id, dropDeleted({ ...(m.get(ref.id) || {}), ...data }));
-  else m.set(ref.id, dropDeleted({ ...data }));
+    m.set(ref.id, resolve(m.get(ref.id), data));
+  } else if (mode === 'merge') m.set(ref.id, resolve(m.get(ref.id) || {}, data));
+  else m.set(ref.id, resolve({}, data));
+  if (local) noteLocal(ref.col, ref.id);
   state.writes.push({ mode, path: ref.col, id: ref.id, data });
 }
 
@@ -174,10 +260,13 @@ export function doc(parent, ...segs) {
   return { col, id };
 }
 export const deleteField = () => DELETE;
+export const increment = (n) => ({ __increment: n });
+export const initializeFirestore = (_app, settings) => { state.firestoreSettings = settings || {}; return {}; };
+export const setLogLevel = (level) => { state.logLevel = level; };
 export const getDoc = async (r) => { if (!canRead(r.col)) throw denied(); return snapDoc(r); };
-export const setDoc = async (r, data, opts) => { maybeFail(); canWrite(); write(r, data, opts && opts.merge ? 'merge' : 'set'); fire(r.col, new Set([r.id])); };
-export const updateDoc = async (r, data) => { maybeFail(); canWrite(); write(r, data, 'update'); fire(r.col, new Set([r.id])); };
-export const deleteDoc = async (r) => { maybeFail(); canWrite(); write(r, null, 'delete'); fire(r.col, new Set([r.id])); };
+export const setDoc = async (r, data, opts) => { maybeFail(); canWrite(); write(r, data, opts && opts.merge ? 'merge' : 'set'); fire(r.col, new Set([r.id])); return confirmed(); };
+export const updateDoc = async (r, data) => { maybeFail(); canWrite(); write(r, data, 'update'); fire(r.col, new Set([r.id])); return confirmed(); };
+export const deleteDoc = async (r) => { maybeFail(); canWrite(); write(r, null, 'delete'); fire(r.col, new Set([r.id])); return confirmed(); };
 
 // All or nothing, like the real batch: nothing is written if any of it is refused.
 export function writeBatch() {
@@ -191,6 +280,7 @@ export function writeBatch() {
       const touched = new Map();
       ops.forEach(([r, d, mode]) => { write(r, d, mode); if (!touched.has(r.col)) touched.set(r.col, new Set()); touched.get(r.col).add(r.id); });
       touched.forEach((ids, col) => fire(col, ids));
+      return confirmed();
     }
   };
   return b;
@@ -207,21 +297,26 @@ export async function runTransaction(_db, fn) {
   };
   const result = await fn(t);
   const touched = new Map();
-  ops.forEach(([r, d, mode]) => { write(r, d, mode); if (!touched.has(r.col)) touched.set(r.col, new Set()); touched.get(r.col).add(r.id); });
-  touched.forEach((ids, col) => fire(col, ids));
+  // Saved on the server straight away, but never shown locally: unconnected,
+  // the phone only sees it when the connection brings it back.
+  ops.forEach(([r, d, mode]) => { write(r, d, mode, { local: false }); if (!touched.has(r.col)) touched.set(r.col, new Set()); touched.get(r.col).add(r.id); });
+  if (state.connected) touched.forEach((ids, col) => fire(col, ids));
   return result;
 }
 
-export function onSnapshot(target, cb, onError) {
+export function onSnapshot(target, a, b, c) {
+  // onSnapshot(ref, cb, onError) or onSnapshot(ref, options, cb, onError)
+  const [opts, cb, onError] = typeof a === 'function' ? [{}, a, b] : [a || {}, b, c];
   const sub = target.__col ? { path: target.__col, id: null, cb } : { path: target.col, id: target.id, cb };
+  sub.withMeta = !!opts.includeMetadataChanges;
   // A refused listener reports once and never delivers, as in the real thing.
   if (!canRead(sub.path)) { setTimeout(() => onError && onError(denied()), 5); return () => {}; }
   state.subs.push(sub);
   // First delivery is async, as in the real thing.
   setTimeout(() => {
     if (!state.subs.includes(sub)) return;
-    if (sub.id == null) cb(snapCol(sub.path));
-    else cb(snapDoc({ col: sub.path, id: sub.id }));
+    sub.ready = true;
+    deliver(sub);
   }, 5);
   return () => { state.subs = state.subs.filter((s) => s !== sub); };
 }

@@ -27,6 +27,14 @@ the logs, only Ant and Amy write, only they read notes and photos).
 `security.mjs` covers that: the read-only view, signing in, notes moving to the
 private store, text that can't run as code, and the backup file.
 
+The stand-in is connected at once unless a fixture says `connectAfter: ms`.
+Until then it behaves like Firestore on a slow phone: listeners see only what
+this phone wrote (marked `fromCache`), plain writes show at once and are
+confirmed on connecting, and a transaction is saved but not seen until the
+connection comes up. `window.__fb.connect()` and `.disconnect()` move it by
+hand. `connection.mjs` covers that: "Connecting…" instead of zeros, a log saved
+while connecting showing at once, and the Speed check's timeline and switches.
+
 `boot.mjs` holds the shared setup: a fixed clock, a fixture of logs, and every
 CDN answered locally. Without `setup.sh` the tests still run — Tailwind falls
 back to `.hidden` only and Leaflet to a do-nothing fake — but screenshots won't

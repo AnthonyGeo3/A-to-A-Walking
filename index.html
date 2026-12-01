@@ -531,6 +531,7 @@
         <div id="app-header" class="app-header text-center py-5 px-4 sm:px-6">
             <h1 class="text-3xl font-bold text-gray-800">A to A Walking!</h1>
             <p id="header-subtitle" class="text-gray-400 text-sm">Est. Oct 25</p>
+            <p id="sync-status" class="text-xs text-gray-400 mt-1" role="status">Connecting…</p>
         </div>
 
         <div class="p-4 sm:p-6">
@@ -653,6 +654,7 @@
                     <div id="user2-log" class="max-h-64 overflow-y-auto space-y-2"></div>
                 </div>
             </div>
+            <button type="button" id="log-more" class="hidden w-full -mt-3 mb-6 py-2 text-sm font-semibold text-gray-500 hover:text-gray-700 bg-gray-50 rounded-lg border border-gray-200">Show older entries ▼</button>
             <!-- Our walks is always the map you open on; the world view is a second look. -->
             <div class="map-switch" role="group" aria-label="Map view">
                 <button type="button" data-view="walks" aria-pressed="true">📍 Our walks</button>
@@ -690,6 +692,7 @@
         <div id="account-bar" class="hidden text-center text-xs text-gray-400 pb-2">
             Signed in ·
             <button type="button" id="backup-btn" class="underline underline-offset-2 py-1">Download backup</button> ·
+            <button type="button" id="speed-btn" class="underline underline-offset-2 py-1">Speed check</button> ·
             <button type="button" id="sign-out-btn" class="underline underline-offset-2 py-1">Sign out</button>
         </div>
         </div><!-- close padding wrapper -->
@@ -732,7 +735,7 @@
 
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot, collection, query, orderBy, Timestamp, runTransaction, writeBatch, deleteField } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getFirestore, initializeFirestore, setLogLevel, doc, setDoc, updateDoc, onSnapshot, collection, query, orderBy, Timestamp, writeBatch, deleteField, increment } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
         import { getAuth, signInAnonymously, signInWithCustomToken, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
         import { getStorage, ref as storageRef, uploadBytes, getDownloadURL, deleteObject } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-storage.js";
         import { computeWrapped, openWrapped, wrappedYears, yearWord, mountRecap,
@@ -742,6 +745,99 @@
         import { findTrips, dayStates, storedName, tripDates, flagEmoji, applyTripEdits } from './trips.js';
         import { ACTIVITIES, activityFor, logActivities, describe as describeActivities, activityDays,
                  activitySummary, monthActivities, anyExercise, exerciseFromPicker } from './activity.js';
+
+        // --- ⏱️ Speed check ---
+        // A timeline of each open: when sign-in was ready, when the data arrived,
+        // how long saves took, and anything Firebase complained about. Kept for
+        // the last few opens, so a slow one can be looked at afterwards (Speed
+        // check, at the foot of the page). Times are seconds since the app was
+        // tapped. Nothing personal goes in it: no notes, places or step counts.
+        const SPEED_KEY = 'a2a-speed-log';
+        const STURDY_KEY = 'a2a-sturdy-connection';
+        const DETAILED_KEY = 'a2a-speed-detailed';
+        const FIREBASE_VERSION = '11.6.1';
+        const speedFlag = (k) => { try { return localStorage.getItem(k) === '1'; } catch (e) { return false; } };
+        const sturdyConnection = speedFlag(STURDY_KEY);
+        const detailedLog = speedFlag(DETAILED_KEY);
+        const secs = (ms) => `${(ms / 1000).toFixed(1)} s`;
+        let speedSession = null;
+        function startSpeedSession(why) {
+            speedSession = {
+                opened: new Date().toISOString(),
+                why,
+                base: why === 'opened' ? 0 : performance.now(),
+                about: {
+                    phone: navigator.userAgent,
+                    homeScreen: !!(navigator.standalone || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)),
+                    connection: sturdyConnection ? 'sturdier' : 'normal',
+                    detailed: detailedLog,
+                    firebase: FIREBASE_VERSION
+                },
+                events: [],
+                redraws: { count: 0, total: 0, longest: 0 }
+            };
+        }
+        startSpeedSession('opened');
+        let speedSaveTimer = null;
+        function speedSave() {
+            clearTimeout(speedSaveTimer);
+            speedSaveTimer = null;
+            try {
+                const kept = JSON.parse(localStorage.getItem(SPEED_KEY) || '[]').filter(x => x.opened !== speedSession.opened);
+                localStorage.setItem(SPEED_KEY, JSON.stringify([speedSession, ...kept].slice(0, 5)));
+            } catch (e) { /* storage full or blocked: the current open still shows */ }
+        }
+        function speedMark(what, detail) {
+            if (speedSession.events.length >= 400) return;
+            const ev = { t: Math.round(performance.now() - speedSession.base), what };
+            if (detail != null && detail !== '') ev.detail = String(detail).replace(/\s+/g, ' ').slice(0, 240);
+            speedSession.events.push(ev);
+            if (!speedSaveTimer) speedSaveTimer = setTimeout(speedSave, 1000);
+        }
+        speedMark('app code started');
+
+        // Firebase reports trouble through the console. Keep what it says about
+        // connecting; in detailed mode, its own step-by-step log as well, without
+        // the lines that carry your data.
+        ['warn', 'error', ...(detailedLog ? ['log', 'info', 'debug'] : [])].forEach(level => {
+            const original = console[level];
+            if (typeof original !== 'function') return;
+            console[level] = function (...args) {
+                try {
+                    const text = args.map(a => a instanceof Error ? `${a.name}: ${a.message}`
+                        : typeof a === 'string' ? a : (() => { try { return JSON.stringify(a); } catch (e) { return String(a); } })()).join(' ');
+                    const quiet = level === 'log' || level === 'info' || level === 'debug';
+                    if (/firestore|firebase|webchannel/i.test(text) && !(quiet && /received|sending|fields|documentChange|targetChange/i.test(text))) {
+                        speedMark(quiet ? 'firebase' : `firebase ${level}`, text.replace(/^\[[^\]]*\]\s*/, ''));
+                    }
+                } catch (e) { /* never let the log get in the way */ }
+                return original.apply(this, args);
+            };
+        });
+        window.addEventListener('error', (e) => speedMark('page error', e.message));
+        window.addEventListener('unhandledrejection', (e) => speedMark('unhandled error', e.reason && (e.reason.code || e.reason.message || e.reason)));
+        window.addEventListener('online', () => speedMark('phone says: online'));
+        window.addEventListener('offline', () => speedMark('phone says: offline'));
+        window.addEventListener('pageshow', (e) => { if (e.persisted) speedMark('reopened from memory'); });
+        // An app put away for a while and brought back is a new open as far as
+        // the timeline goes; it starts again from zero.
+        let hiddenSince = null;
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                hiddenSince = Date.now();
+                speedMark('app put away');
+                speedSave();
+            } else {
+                const away = hiddenSince ? Date.now() - hiddenSince : 0;
+                hiddenSince = null;
+                if (away > 10 * 60 * 1000) {
+                    speedSave();
+                    startSpeedSession(`back on screen after ${Math.round(away / 60000)} min`);
+                }
+                speedMark('app on screen');
+            }
+        });
+        window.addEventListener('pagehide', () => speedSave());
 
         // --- ⚙️ CHALLENGE DATA ---
         const USER_1_NAME = "Ant";
@@ -989,7 +1085,13 @@
         };
         const appId = typeof __app_id !== 'undefined' ? __app_id : 'walking-challenge-app';
         const app = initializeApp(firebaseConfig);
-        const db = getFirestore(app);
+        // The sturdier connection asks the server for news every few seconds
+        // instead of keeping one long-lived stream open, which some phones
+        // handle badly. It's a switch in Speed check, off unless turned on.
+        const db = sturdyConnection
+            ? initializeFirestore(app, { experimentalForceLongPolling: true })
+            : getFirestore(app);
+        if (detailedLog) setLogLevel('debug');
         const auth = getAuth(app);
         const storage = getStorage(app);
 
@@ -1071,7 +1173,7 @@
         // doc is only a fallback for the split second before the logs snapshot lands, so
         // the bars don't flash zero on load.
         function totalSteps(uid) {
-            if (logData.length) return allTimeSteps[uid] || 0;
+            if (dataReady) return allTimeSteps[uid] || 0;
             return (userData[uid] && userData[uid].steps) || 0;
         }
 
@@ -1107,6 +1209,11 @@
         let authKnown = false;    // until the saved sign-in has loaded, show neither state
         let authUid;
         let uiReady = false;      // listeners up and the map made, so updateUI can run
+        // Until the server has answered once, the only logs on this phone are any
+        // saved since it opened, so totals made from them would be wrong. The
+        // bars wait, and say they're waiting, rather than show zeros.
+        let dataReady = false;
+        let connectionLive = null; // what the last logs snapshot said: from the server, or the saved copy
 
         // Logs as they arrive from the shared collection, and the notes and photos
         // that go with them, which only load once you're signed in.
@@ -1127,7 +1234,52 @@
 
         function refresh() {
             mergeLogs();
-            if (uiReady) updateUI();
+            if (uiReady) requestUpdate();
+        }
+
+        // Several snapshots often land together (both of your docs, the logs, the
+        // notes). Redraw once per screen frame for all of them, not once each. A
+        // page out of sight gets no frames, so a timer stands in.
+        let updateQueued = false;
+        function requestUpdate() {
+            if (updateQueued) return;
+            updateQueued = true;
+            const run = () => {
+                if (!updateQueued) return;
+                updateQueued = false;
+                updateUI();
+            };
+            requestAnimationFrame(run);
+            setTimeout(run, 250);
+        }
+
+        function setConnection(live) {
+            if (connectionLive === live) return;
+            connectionLive = live;
+            speedMark(live ? 'connected: live data' : 'not connected: using the saved copy');
+            renderSyncStatus();
+        }
+        function renderSyncStatus() {
+            const el = document.getElementById('sync-status');
+            if (!el) return;
+            const text = !dataReady ? 'Connecting…' : connectionLive === false ? 'Offline · showing the last data' : '';
+            el.textContent = text;
+            el.classList.toggle('hidden', !text);
+        }
+
+        // One line per listener for the speed check: its first answer, and the
+        // first one from the server if the first came from the saved copy.
+        const speedSeen = {};
+        function speedSnapshot(name, fromCache, count) {
+            const seen = speedSeen[name] || (speedSeen[name] = { first: false, live: false });
+            if (!seen.first) {
+                seen.first = true;
+                seen.live = !fromCache;
+                speedMark(`${name}: first data from the ${fromCache ? 'saved copy' : 'server'}`, count);
+            } else if (!fromCache && !seen.live) {
+                seen.live = true;
+                speedMark(`${name}: data from the server`, count);
+            }
         }
 
         function applyAuth(user) {
@@ -1141,10 +1293,17 @@
             privateLogs = {};
             privateLoaded = false;
             if (canEdit) {
-                privateUnsub = onSnapshot(privateCollectionRef, (snap) => {
+                let privateSeen = false;
+                privateUnsub = onSnapshot(privateCollectionRef, { includeMetadataChanges: true }, (snap) => {
+                    speedSnapshot('notes and photos', snap.metadata.fromCache, snap.size);
+                    const wasLoaded = privateLoaded;
+                    // Only the server's answer counts as loaded: an empty saved copy
+                    // would make a backup with no notes in it.
+                    if (!snap.metadata.fromCache) privateLoaded = true;
+                    if (privateSeen && !snap.docChanges().length && wasLoaded === privateLoaded) return;
+                    privateSeen = true;
                     privateLogs = {};
                     snap.docs.forEach(d => { privateLogs[d.id] = d.data(); });
-                    privateLoaded = true;
                     refresh();
                     moveLegacyPrivateFields();
                 }, (err) => {
@@ -1217,12 +1376,111 @@
         document.getElementById('sign-out-btn').addEventListener('click', signOutHere);
         document.getElementById('backup-btn').addEventListener('click', () => downloadBackup());
 
+        // --- ⏱️ Speed check: the panel ---
+        function speedSessions() {
+            let saved = [];
+            try { saved = JSON.parse(localStorage.getItem(SPEED_KEY) || '[]'); } catch (e) { /* none kept */ }
+            return [speedSession, ...saved.filter(x => x && x.opened !== speedSession.opened)].slice(0, 5);
+        }
+        function speedSummary(ses) {
+            const find = (test) => ses.events.find(e => test(e.what));
+            const last = (what) => ses.events.filter(e => e.what === what).pop();
+            const at = (e) => e ? secs(e.t) : 'not yet';
+            const renewed = find(w => w.startsWith('sign-in renew'));
+            const shown = last('save on screen'), confirmed = last('save confirmed by the server'), failed = last('save failed');
+            const rows = [
+                ['Sign-in ready', at(find(w => w === 'sign-in ready'))],
+                ['Sign-in renewal', renewed ? (renewed.detail || renewed.what) : 'not yet'],
+                ['First data from the server', at(find(w => w === 'logs: first data from the server' || w === 'logs: data from the server'))],
+                ['Steps on screen', at(find(w => w === 'steps on screen'))]
+            ];
+            if (shown || confirmed || failed) {
+                rows.push(['Last save', failed ? `failed: ${failed.detail || ''}`
+                    : `on screen after ${shown ? shown.detail : 'not yet'}, confirmed after ${confirmed ? confirmed.detail : 'not yet'}`]);
+            }
+            rows.push(['Times not connected', String(ses.events.filter(e => e.what.startsWith('not connected')).length)]);
+            rows.push(['Firebase warnings', String(ses.events.filter(e => /^firebase (warn|error)/.test(e.what)).length)]);
+            rows.push(['Redraws', ses.redraws.count ? `${ses.redraws.count}, longest ${Math.round(ses.redraws.longest)} ms` : 'none yet']);
+            return rows;
+        }
+        function speedReport(ses) {
+            return [
+                'A to A Walking speed check',
+                `Opened: ${new Date(ses.opened).toLocaleString('en-GB')}${ses.why !== 'opened' ? ` (${ses.why})` : ''}`,
+                `Phone: ${ses.about.phone}`,
+                `Home-screen app: ${ses.about.homeScreen ? 'yes' : 'no'}`,
+                `Connection: ${ses.about.connection}${ses.about.detailed ? ', detailed log' : ''}`,
+                `Firebase: ${ses.about.firebase}`,
+                '',
+                'Summary',
+                ...speedSummary(ses).map(([k, v]) => `  ${k}: ${v}`),
+                '',
+                ses.why === 'opened' ? 'Timeline (seconds after the app was tapped)' : 'Timeline (seconds after it came back on screen)',
+                ...ses.events.map(e => `  ${(e.t / 1000).toFixed(2).padStart(7)}  ${e.what}${e.detail ? ' · ' + e.detail : ''}`)
+            ].join('\n');
+        }
+        function speedBodyHtml(i) {
+            const list = speedSessions();
+            const ses = list[i] || list[0];
+            return `<table class="w-full text-xs mb-3">${speedSummary(ses).map(([k, v]) =>
+                    `<tr><td class="text-gray-500 pr-2 py-0.5 align-top">${esc(k)}</td><td class="text-right font-semibold">${esc(v)}</td></tr>`).join('')}</table>
+                <textarea id="speed-report" readonly class="w-full h-32 text-[10px] leading-tight font-mono border rounded p-2">${esc(speedReport(ses))}</textarea>`;
+        }
+        function openSpeedCheck() {
+            speedSave();
+            const options = speedSessions().map((x, i) => `<option value="${i}">${i === 0 ? 'This open' : esc(new Date(x.opened).toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }))}${x.why !== 'opened' ? ' (came back on screen)' : ''}</option>`).join('');
+            const switchesPending = speedFlag(STURDY_KEY) !== sturdyConnection || speedFlag(DETAILED_KEY) !== detailedLog;
+            showModal('Speed check', `
+                <div class="max-h-[70vh] overflow-y-auto text-sm">
+                    <p class="text-xs text-gray-500 mb-2">How long this open took, in seconds from tapping the app. Copy the report and send it on.</p>
+                    <select id="speed-session" class="w-full border rounded p-1 text-sm mb-2">${options}</select>
+                    <div id="speed-body">${speedBodyHtml(0)}</div>
+                    <button type="button" id="speed-copy" class="w-full bg-gray-700 text-white font-semibold rounded-lg py-2 mt-2">Copy report</button>
+                    <p id="speed-copied" class="text-xs text-center text-gray-500 min-h-[1rem] mt-1"></p>
+                    <label class="flex items-start gap-2 mt-3"><input type="checkbox" id="speed-sturdy" class="mt-1" ${speedFlag(STURDY_KEY) ? 'checked' : ''}>
+                        <span>Use the sturdier connection<br><span class="text-xs text-gray-500">Asks for news every few seconds instead of holding one connection open.</span></span></label>
+                    <label class="flex items-start gap-2 mt-2"><input type="checkbox" id="speed-detailed" class="mt-1" ${speedFlag(DETAILED_KEY) ? 'checked' : ''}>
+                        <span>Record Firebase's detailed log<br><span class="text-xs text-gray-500">More lines in the report. Turn it off when you're done.</span></span></label>
+                    <p id="speed-reopen" class="${switchesPending ? '' : 'hidden'} text-xs text-amber-700 mt-2">This takes effect when the app next opens.
+                        <button type="button" id="speed-reopen-now" class="underline font-semibold">Reopen now</button></p>
+                </div>`, () => {}, 'Close');
+        }
+        document.addEventListener('change', (e) => {
+            if (e.target.id === 'speed-session') {
+                document.getElementById('speed-body').innerHTML = speedBodyHtml(Number(e.target.value));
+                document.getElementById('speed-copied').textContent = '';
+            }
+            if (e.target.id === 'speed-sturdy' || e.target.id === 'speed-detailed') {
+                try { localStorage.setItem(e.target.id === 'speed-sturdy' ? STURDY_KEY : DETAILED_KEY, e.target.checked ? '1' : '0'); } catch (err) { /* can't keep it */ }
+                const pending = speedFlag(STURDY_KEY) !== sturdyConnection || speedFlag(DETAILED_KEY) !== detailedLog;
+                document.getElementById('speed-reopen').classList.toggle('hidden', !pending);
+            }
+        });
+        document.addEventListener('click', async (e) => {
+            if (e.target.closest('#speed-btn')) { openSpeedCheck(); return; }
+            if (e.target.closest('#speed-reopen-now')) { speedSave(); location.reload(); return; }
+            if (e.target.closest('#speed-copy')) {
+                const box = document.getElementById('speed-report');
+                const say = (msg) => { document.getElementById('speed-copied').textContent = msg; };
+                try {
+                    await navigator.clipboard.writeText(box.value);
+                    say('Copied. Paste it into a message.');
+                } catch (err) {
+                    box.focus();
+                    box.select();
+                    let ok = false;
+                    try { ok = document.execCommand('copy'); } catch (err2) { /* not allowed */ }
+                    say(ok ? 'Copied. Paste it into a message.' : 'Select the text above and copy it.');
+                }
+            }
+        });
+
         // Notes and photos used to sit on the shared logs. The first signed-in phone
         // to open moves them across. Each log's copy and its removal go in the same
         // all-or-nothing write, so nothing can fall between the two.
         let moving = false;
         async function moveLegacyPrivateFields() {
-            if (!canEdit || !privateLoaded || moving) return;
+            if (!canEdit || !privateLoaded || !dataReady || moving) return;
             const legacy = publicLogs.filter(l => PRIVATE_FIELDS.some(k => k in l));
             if (!legacy.length) return;
             moving = true;
@@ -1270,7 +1528,7 @@
         // Everything as one file: every log with its note and photo link, both of
         // your docs and the trip edits. The photos themselves stay in Firebase.
         async function downloadBackup() {
-            if (!privateLoaded) { alert('Still loading your notes and photos. Try again in a moment.'); return; }
+            if (!privateLoaded || !dataReady) { alert('Still loading your notes and photos. Try again in a moment.'); return; }
             const data = {
                 app: 'A to A Walking',
                 exportedAt: new Date().toISOString(),
@@ -1404,15 +1662,6 @@
 
         // --- Logic ---
 
-        async function initializeUserDocs() {
-            if (!canEdit) return;
-            try {
-                const [u1, u2] = await Promise.all([getDoc(user1DocRef), getDoc(user2DocRef)]);
-                if (!u1.exists()) await setDoc(user1DocRef, { name: "Ant", steps: 0 });
-                if (!u2.exists()) await setDoc(user2DocRef, { name: "Amy", steps: 0 });
-            } catch (e) { console.error(e); }
-        }
-        
         // --- Render Helpers ---
 
         // Next stop on the annual journey (replays the original milestone list from zero each year)
@@ -1704,19 +1953,26 @@
             renderPassport();
         });
 
+        // Every log was drawn on every update, over 800 rows and growing by two a
+        // day, which was most of the work the page did. The newest come first;
+        // older ones are a tap away.
+        const LOG_PAGE = 60;
+        let logLimit = LOG_PAGE;
         function renderLogs() {
             const logs = [...logData].sort((a,b) => b.date.toMillis() - a.date.toMillis());
+            let more = false;
             ['user1', 'user2'].forEach(uid => {
                 const el = document.getElementById(`${uid}-log`);
                 el.innerHTML = '';
                 const uLogs = logs.filter(l => l.userId === uid);
-                uLogs.forEach(l => {
+                if (uLogs.length > logLimit) more = true;
+                uLogs.slice(0, logLimit).forEach(l => {
                     const div = document.createElement('div');
                     div.className = 'log-entry p-2 border rounded text-xs bg-white flex justify-between items-start gap-2';
                     const date = l.date.toDate().toLocaleDateString('en-GB', {day:'numeric', month:'short'});
                     const photoPathAttr = l.photoPath ? ` data-photo-path="${esc(l.photoPath)}"` : '';
                     const thumb = l.photoUrl
-                        ? `<img src="${esc(l.photoUrl)}" class="log-photo-thumb" data-id="${esc(l.id)}" data-url="${esc(l.photoUrl)}" alt="Log photo" />`
+                        ? `<img src="${esc(l.photoUrl)}" class="log-photo-thumb" data-id="${esc(l.id)}" data-url="${esc(l.photoUrl)}" alt="Log photo" loading="lazy" decoding="async" />`
                         : '';
                     div.innerHTML = `
                         <div class="flex gap-2 flex-1 min-w-0 items-start">
@@ -1746,7 +2002,12 @@
                     el.appendChild(div);
                 });
             });
+            document.getElementById('log-more').classList.toggle('hidden', !more);
         }
+        document.getElementById('log-more').addEventListener('click', () => {
+            logLimit += 120;
+            renderLogs();
+        });
 
         // Has this person logged anything dated today? Used to decide whether today
         // should count towards the daily average — otherwise the average sags all day
@@ -2397,7 +2658,7 @@
                         <span class="font-bold text-sm ${isAnt ? 'text-green-700' : 'text-purple-700'}">${esc(userData[log.userId].name)}</span>
                         <span class="text-[10px] text-gray-400">${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</span>
                     </div>
-                    ${log.photoUrl ? `<img src="${esc(log.photoUrl)}" alt="" class="w-full rounded-md mb-2" />` : ''}
+                    ${log.photoUrl ? `<img src="${esc(log.photoUrl)}" alt="" class="w-full rounded-md mb-2" loading="lazy" decoding="async" />` : ''}
                     ${log.note ? `<p class="text-sm text-gray-700 italic mb-1">"${esc(log.note)}"</p>` : ''}
                     ${log.locationName ? `<p class="text-xs text-gray-500 mb-1">📍 ${esc(log.locationName)}</p>` : ''}
                     <p class="text-xs font-semibold ${isAnt ? 'text-green-600' : 'text-purple-600'}">${log.steps.toLocaleString()} steps</p>
@@ -2490,7 +2751,7 @@
                     let icon;
                     if (log.photoUrl) {
                         icon = L.divIcon({
-                            html: `<div class="photo-pin ${isAnt ? '' : 'amy'}"><img src="${esc(log.photoUrl)}" alt="" /></div>`,
+                            html: `<div class="photo-pin ${isAnt ? '' : 'amy'}"><img src="${esc(log.photoUrl)}" alt="" loading="lazy" decoding="async" /></div>`,
                             className: 'photo-pin-wrap', // combined with .leaflet-div-icon — we override its styles
                             iconSize: [44, 54],          // 44 circle + 10 tail
                             iconAnchor: [22, 54],
@@ -2527,7 +2788,7 @@
 
                             ${log.note ? `<div class="italic text-gray-700 mb-1">"${esc(log.note)}"</div>` : ''}
                             ${shortLocation ? `<div class="text-gray-500 text-xs flex items-center gap-1"><svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" /><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" /></svg> ${esc(shortLocation)}</div>` : ''}
-                            ${log.photoUrl ? `<img src="${esc(log.photoUrl)}" class="popup-photo" data-id="${esc(log.id)}" data-url="${esc(log.photoUrl)}" alt="Log photo" />` : ''}
+                            ${log.photoUrl ? `<img src="${esc(log.photoUrl)}" class="popup-photo" data-id="${esc(log.id)}" data-url="${esc(log.photoUrl)}" alt="Log photo" loading="lazy" decoding="async" />` : ''}
                         </div>`;
                     
                     marker.bindPopup(popupContent, { maxWidth: 220 });
@@ -2960,12 +3221,14 @@
                             }
                         }
                     }
-                    await runTransaction(db, async t => {
-                        const ref = uid==='user1'?user1DocRef:user2DocRef;
-                        const u = await t.get(ref);
-                        t.update(ref, { steps: Math.max(0, u.data().steps - parseInt(steps)) });
-                        t.delete(doc(logsCollectionRef, id));
-                        t.delete(privateRef(id));
+                    // A batch, like adding: it goes from the screen at once.
+                    const batch = writeBatch(db);
+                    batch.delete(doc(logsCollectionRef, id));
+                    batch.delete(privateRef(id));
+                    batch.set(uid === 'user1' ? user1DocRef : user2DocRef, { steps: increment(-parseInt(steps, 10)) }, { merge: true });
+                    batch.commit().catch(err => {
+                        console.error(err);
+                        alert('That entry was not deleted: ' + ((err && err.message) || err));
                     });
                 });
             }
@@ -3066,12 +3329,22 @@
             });
         }
 
+        // The save being watched for the speed check: when it shows on screen.
+        let pendingSave = null;
+        function speedSaveSeen() {
+            if (!pendingSave || pendingSave.shown) return;
+            if (!publicLogs.some(l => l.id === pendingSave.id)) return;
+            pendingSave.shown = true;
+            speedMark('save on screen', secs(performance.now() - pendingSave.asked));
+        }
+
         async function handleStepSubmit(e) {
             e.preventDefault();
             if (!currentUser || !canEdit) return;
             const steps = parseInt(stepInput.value, 10);
             if (isNaN(steps) || steps <= 0) return;
             
+            const knownTotals = dataReady;
             const oldSteps = totalSteps(currentUser);
             // Snapshot the annual total too — a backdated log only moves it if the date
             // actually falls inside the current challenge year.
@@ -3090,16 +3363,30 @@
             // few lines down and the show is offered again there.
             wrappedHold = true;
             try {
-                await runTransaction(db, async (t) => {
-                    const uDoc = await t.get(currentUser === 'user1' ? user1DocRef : user2DocRef);
-                    const newTotal = uDoc.data().steps + steps;
-                    t.update(uDoc.ref, { steps: newTotal });
-                    t.set(doc(logsCollectionRef), {
-                        userId: currentUser, steps: steps, date: Timestamp.fromDate(selectedDate),
-                        // Only present when ticked, so a plain log looks exactly like one from before.
-                        ...(exercise || {})
-                    });
+                // A plain batch, not a transaction: Firestore shows it on this phone
+                // at once and sends it as soon as it can, so the log is there to add
+                // a photo or note to straight away. A transaction is only seen once
+                // the server sends it back, which on a slow connection is minutes.
+                // The counter goes up on the server with increment(), so two phones
+                // logging at once still add up.
+                const logRef = doc(logsCollectionRef);
+                const batch = writeBatch(db);
+                batch.set(logRef, {
+                    userId: currentUser, steps: steps, date: Timestamp.fromDate(selectedDate),
+                    // Only present when ticked, so a plain log looks exactly like one from before.
+                    ...(exercise || {})
                 });
+                batch.set(currentUser === 'user1' ? user1DocRef : user2DocRef, { steps: increment(steps) }, { merge: true });
+                const asked = performance.now();
+                pendingSave = { id: logRef.id, asked };
+                speedMark('save started');
+                batch.commit()
+                    .then(() => speedMark('save confirmed by the server', secs(performance.now() - asked)))
+                    .catch(err => {
+                        speedMark('save failed', err && (err.code || err.message));
+                        console.error(err);
+                        alert('Those steps did not save: ' + ((err && err.message) || err));
+                    });
                 stepForm.reset();
                 resetExerciseToggle();
                 {
@@ -3109,11 +3396,13 @@
                 
                 // Celebrations fire on *crossing*, checked here rather than on render —
                 // so nothing can be missed depending on what happens to be on screen.
+                // Before the first data has arrived the totals aren't known, so
+                // there is nothing to measure a crossing against.
                 const newSteps = oldSteps + steps;
                 const newAnnual = oldAnnual + (countsThisYear ? steps : 0);
 
-                const crossedAllTime = ALL_MILESTONES.filter(m => oldSteps < m.steps && newSteps >= m.steps);
-                const crossedAnnual = countsThisYear
+                const crossedAllTime = knownTotals ? ALL_MILESTONES.filter(m => oldSteps < m.steps && newSteps >= m.steps) : [];
+                const crossedAnnual = knownTotals && countsThisYear
                     ? MASTER_MILESTONES.filter(m => oldAnnual < m.steps && newAnnual >= m.steps)
                     : [];
 
@@ -3309,6 +3598,22 @@
         // the section you are reading should not fold itself up because the other
         // one just logged a walk.
         let wrappedRecapExpanded = false;
+        // Everything the recap is made from, as one string: that year's logs (with
+        // their notes, photos, places and exercise), your names and your goals.
+        let lastRecapKey = '';
+        function recapKey(n) {
+            const from = challengeYearStart(n), to = challengeYearEnd(n);
+            const parts = [n, userData.user1.name, userData.user2.name, JSON.stringify(getStretch('user1')), JSON.stringify(getStretch('user2'))];
+            for (const l of logData) {
+                if (!l.date || typeof l.date.toDate !== 'function') continue;
+                const d = l.date.toDate();
+                if (d < from || d >= to) continue;
+                parts.push([l.id, l.userId, l.steps, +d, l.note || '', l.photoUrl || '', l.locationName || '', l.lat, l.lng,
+                    (l.exercise || []).join(','), l.exerciseOther || ''].join('~'));
+            }
+            return parts.join('|');
+        }
+
         function renderWrappedRecap() {
             const section = document.getElementById('wrapped-recap-section');
             const host = document.getElementById('wrapped-recap');
@@ -3317,7 +3622,12 @@
             if (n == null || !logData.length) { section.classList.add('hidden'); return; }
             section.classList.remove('hidden');
             document.getElementById('wrapped-recap-heading').textContent = `📖 ${yearWord(n)} Recap`;
-            // Rebuilt from the live logs, so it can never drift from the show.
+            // Rebuilt from the live logs, so it can never drift from the show, but
+            // only when something in that year changed: it was a fifth of every
+            // redraw, and the year it shows is usually over.
+            const key = recapKey(n);
+            if (key === lastRecapKey && host.childElementCount) return;
+            lastRecapKey = key;
             mountRecap(host, buildWrappedStats(n), {
                 onPlay: playWrapped,
                 expanded: wrappedRecapExpanded,
@@ -3343,6 +3653,16 @@
         // Move updateUI definition before main calls it
         function updateUI() {
             if (!userData.user1 || !userData.user2) return;
+            const started = performance.now();
+            renderSyncStatus();
+            if (!dataReady) {
+                // Not connected yet. Anything saved on this phone since it opened
+                // still shows in the list, so a photo or note can go on straight
+                // away; the totals wait for the server.
+                renderWaiting();
+                renderLogs();
+                return;
+            }
             recomputeYearTotals(); // everything annual derives from this
             renderBars();
             renderMemories();
@@ -3359,6 +3679,23 @@
             renderWorld();
             renderWrappedRecap();
             tryPendingWrapped();
+            speedRedraw(performance.now() - started);
+        }
+
+        function renderWaiting() {
+            document.getElementById('ant-progress-row').innerHTML =
+                '<div class="text-center text-sm text-gray-400 py-6 rounded-xl border border-dashed border-gray-200">Fetching your steps…</div>';
+            document.getElementById('amy-progress-row').innerHTML = '';
+        }
+
+        let stepsShown = false;
+        function speedRedraw(ms) {
+            const r = speedSession.redraws;
+            r.count++;
+            r.total += ms;
+            r.longest = Math.max(r.longest, ms);
+            if (!stepsShown) { stepsShown = true; speedMark('steps on screen'); }
+            if (ms > 250) speedMark('slow redraw', `${Math.round(ms)} ms`);
         }
 
         // --- 🍂 Seasons ---
@@ -3639,9 +3976,18 @@
                 // any sign-in at all, so keep making one while it's allowed.
                 try { await signInAnonymously(auth); } catch (e) { /* switched off: fine */ }
             }
+            const who = auth.currentUser;
+            speedMark('sign-in ready', !who ? 'nobody' : who.isAnonymous ? 'visitor' : 'your account');
+            // Firebase can't connect until the sign-in is fresh, and on the first
+            // open after an hour or more it has to be renewed. Timed, not waited for.
+            if (who && typeof who.getIdTokenResult === 'function') {
+                const asked = performance.now();
+                who.getIdTokenResult()
+                    .then(r => speedMark('sign-in renewed', `${secs(performance.now() - asked)}, ${Date.now() - Date.parse(r.issuedAtTime) < 60000 ? 'new just now' : 'still valid'}`))
+                    .catch(e => speedMark('sign-in renewal failed', e && (e.code || e.message)));
+            }
             applyAuth(auth.currentUser);
 
-            await initializeUserDocs();
             const sub = document.getElementById('header-subtitle');
             if (sub) sub.textContent = `Year ${currentChallengeYear()} · Est. Oct 25`;
             initializeMap();
@@ -3650,14 +3996,18 @@
             stepForm.addEventListener('submit', handleStepSubmit);
 
             // --- Real-time Listeners ---
-            onSnapshot(user1DocRef, (doc) => {
-                if(doc.exists()) userData.user1 = { ...userData.user1, ...doc.data() };
-                updateUI();
+            // Nothing waits before these start: they are what the page is made of.
+            const watchUser = (uid, ref, name) => onSnapshot(ref, (d) => {
+                speedSnapshot(`${name}'s details`, d.metadata.fromCache, d.exists() ? 1 : 0);
+                if (d.exists()) userData[uid] = { ...userData[uid], ...d.data() };
+                // A brand-new database: make the doc, but only once the server
+                // itself says it isn't there (the saved copy is empty at first).
+                else if (!d.metadata.fromCache && canEdit) setDoc(ref, { name, steps: 0 }, { merge: true }).catch(e => console.error(e));
+                requestUpdate();
             });
-            onSnapshot(user2DocRef, (doc) => {
-                if(doc.exists()) userData.user2 = { ...userData.user2, ...doc.data() };
-                updateUI();
-            });
+            speedMark('listening for data');
+            watchUser('user1', user1DocRef, USER_1_NAME);
+            watchUser('user2', user2DocRef, USER_2_NAME);
             onSnapshot(tripsDocRef, (d) => {
                 const data = (d.exists() && d.data()) || {};
                 tripNames = data.names || {};
@@ -3665,11 +4015,25 @@
                 renderTrips();
             });
             const logsQuery = query(logsCollectionRef, orderBy("date", "desc"));
-            onSnapshot(logsQuery, (snapshot) => {
+            let logsSeen = false;
+            // With metadata changes, so the page hears when the connection comes
+            // up even if no log changed while it was down.
+            onSnapshot(logsQuery, { includeMetadataChanges: true }, (snapshot) => {
+                const live = !snapshot.metadata.fromCache;
+                speedSnapshot('logs', !live, snapshot.size);
+                const wasReady = dataReady;
+                if (live) dataReady = true;
+                setConnection(live);
+                const changed = !logsSeen || snapshot.docChanges().length > 0;
+                logsSeen = true;
+                if (!changed && wasReady === dataReady) return; // only the connection changed
                 publicLogs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                speedSaveSeen();
                 refresh();
-                auditStepTotals();
-                moveLegacyPrivateFields();
+                if (dataReady) {
+                    auditStepTotals();
+                    moveLegacyPrivateFields();
+                }
             });
             uiReady = true;
             // Signing in or out from here on.
