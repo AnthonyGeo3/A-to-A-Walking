@@ -1,4 +1,4 @@
-const CACHE_NAME = 'a2a-walking-v28';
+const CACHE_NAME = 'a2a-walking-v29';
 const CORE_ASSETS = [
   '/A-to-A-Walking/',
   '/A-to-A-Walking/index.html',
@@ -38,12 +38,15 @@ self.addEventListener('activate', event => {
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
 
-  // Always go to network for Firebase, Nominatim, and API calls
+  // Always go to network for Firebase, Nominatim, and API calls. Map tiles
+  // too: kept here they were never thrown away, and the browser's own cache
+  // already holds the ones in use.
   if (url.hostname.includes('firestore') ||
       url.hostname.includes('googleapis') ||
       url.hostname.includes('gstatic') ||
       url.hostname.includes('nominatim') ||
-      url.hostname.includes('firebase')) {
+      url.hostname.includes('firebase') ||
+      url.hostname.includes('tile.openstreetmap.org')) {
     return; // Let the browser handle it normally
   }
 
